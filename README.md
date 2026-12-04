@@ -2,8 +2,8 @@
 
 Region-first screenshot tool for **wlroots** compositors (built for **labwc** on Raspberry Pi 5).
 
-Press the key, the screen freezes and dims, drag a rectangle — done. The PNG is saved
-and copied to the clipboard.
+Press the key, the screen freezes and dims, drag a rectangle, adjust it if needed and
+press Enter — done. The PNG is saved and copied to the clipboard.
 
 - Native capture through `wlr-screencopy` (no `grim`/`slurp`), ~0.1 s for 1080p on a Pi 5
 - Frozen screen during selection: you get exactly what you saw
@@ -24,11 +24,17 @@ pishot [options]
       --no-notify     no desktop notification
 ```
 
-| During selection          | Action                         |
-|---------------------------|--------------------------------|
-| drag with left button     | select region                  |
-| single click / Enter      | whole screen under the pointer |
-| Esc / right click         | cancel (exit code 1)           |
+| During selection                    | Action                                         |
+|-------------------------------------|------------------------------------------------|
+| drag with left button               | draw a region (drag outside it to start over)  |
+| hold Space while dragging           | move the region instead of resizing it         |
+| drag an edge / corner handle        | resize the region                              |
+| drag inside the region              | move the region                                |
+| arrow keys (Shift: 10 px)           | move the region by 1 px                        |
+| Ctrl + arrow keys (Shift: 10 px)    | resize from the bottom-right corner            |
+| Enter / double click inside         | capture the region                             |
+| single click / Enter, no region     | whole screen under the pointer                 |
+| Esc / right click                   | drop the region; with no region, cancel (exit code 1) |
 
 Files go to `$PISHOT_DIR`, or `~/Partage/Captures` by default, named
 `capture_YYYY-MM-DD_HH-MM-SS.png`. Clipboard uses `wl-copy` (package `wl-clipboard`),

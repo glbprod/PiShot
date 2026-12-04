@@ -11,7 +11,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Command, Stdio},
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use smithay_client_toolkit::{
@@ -40,7 +40,11 @@ use smithay_client_toolkit::{
 use wayland_client::{
     globals::registry_queue_init,
     protocol::{wl_keyboard, wl_output, wl_pointer, wl_seat, wl_shm, wl_surface},
-    Connection, Proxy, QueueHandle, WEnum,
+    Connection, EventQueue, Proxy, QueueHandle, WEnum, backend::WaylandError,
+};
+use rustix::{
+    event::{poll, PollFd, PollFlags, Timespec},
+    io::Errno,
 };
 use wayland_protocols_wlr::screencopy::v1::client::{
     zwlr_screencopy_frame_v1::{self, ZwlrScreencopyFrameV1},
@@ -56,6 +60,19 @@ const BTN_RIGHT: u32 = 0x111;
 const KEY_ESC: u32 = 1;
 const KEY_ENTER: u32 = 28;
 const KEY_KPENTER: u32 = 96;
+const KEY_SPACE: u32 = 57;
+const KEY_UP: u32 = 103;
+const KEY_LEFT: u32 = 105;
+const KEY_RIGHT: u32 = 106;
+const KEY_DOWN: u32 = 108;
+const KEY_LSHIFT: u32 = 42;
+const KEY_RSHIFT: u32 = 54;
+const KEY_LCTRL: u32 = 29;
+const KEY_RCTRL: u32 = 97;
+/// Délai maximal entre les deux clics d'un double-clic.
+const DOUBLE_CLICK_MS: u32 = 400;
+/// Marge de saisie des bords de la sélection, en pixels logiques.
+const HANDLE_TOL: f64 = 8.0;
 /// Dossier par défaut si PISHOT_DIR n'est pas défini (relatif à $HOME).
 const DEFAULT_DIR: &str = "Partage/Captures";
 
@@ -83,8 +100,12 @@ Usage : pishot [options]
       --no-notify     pas de notification
   -h, --help          cette aide
 
-Sélection : glisser à la souris · clic simple ou Entrée = écran entier
-            Échap ou clic droit = annuler
+Sélection : glisser à la souris (Espace maintenue = déplacer le tracé)
+            puis ajuster : bords/coins = redimensionner, intérieur = déplacer,
+            flèches = déplacer (Maj : 10 px), Ctrl + flèches = redimensionner
+            Entrée ou double-clic dans la sélection = capturer
+            sans sélection : clic simple ou Entrée = écran entier
+            Échap ou clic droit = annuler la sélection, puis quitter
 Dossier   : $PISHOT_DIR, sinon ~/Partage/Captures";
 
 fn parse_args() -> Result<Options, String> {
@@ -145,10 +166,127 @@ struct Overlay {
     dimmed: Vec<u32>,
 }
 
-struct Drag {
+/// Sélection en pixels de capture, toujours normalisée (l ≤ r, t ≤ b) et dans l'écran.
+#[derive(Clone, Copy)]
+struct Sel {
     ov: usize,
-    start: (f64, f64),
-    cur: (f64, f64),
+    l: f64,
+    t: f64,
+    r: f64,
+    b: f64,
+}
+
+// Bords saisis lors d'un redimensionnement (0 = intérieur, donc déplacement).
+const EDGE_L: u8 = 1;
+const EDGE_R: u8 = 2;
+const EDGE_T: u8 = 4;
+const EDGE_B: u8 = 8;
+
+impl Sel {
+    fn at(ov: usize, p: (f64, f64)) -> Self {
+        Sel { ov, l: p.0, t: p.1, r: p.0, b: p.1 }
+    }
+
+    fn span(ov: usize, a: (f64, f64), b: (f64, f64)) -> Self {
+        Sel { ov, l: a.0.min(b.0), t: a.1.min(b.1), r: a.0.max(b.0), b: a.1.max(b.1) }
+    }
+
+    /// Translate sans sortir de l'écran (cw × ch) ; renvoie le déplacement appliqué.
+    fn translate(&mut self, dx: f64, dy: f64, cw: f64, ch: f64) -> (f64, f64) {
+        let dx = dx.clamp(-self.l, (cw - self.r).max(-self.l));
+        let dy = dy.clamp(-self.t, (ch - self.b).max(-self.t));
+        self.l += dx;
+        self.r += dx;
+        self.t += dy;
+        self.b += dy;
+        (dx, dy)
+    }
+
+    /// Déplace les bords saisis vers `p` ; si un bord passe de l'autre côté, on inverse.
+    fn resize(&mut self, edges: &mut u8, p: (f64, f64)) {
+        if *edges & EDGE_L != 0 {
+            self.l = p.0;
+        }
+        if *edges & EDGE_R != 0 {
+            self.r = p.0;
+        }
+        if *edges & EDGE_T != 0 {
+            self.t = p.1;
+        }
+        if *edges & EDGE_B != 0 {
+            self.b = p.1;
+        }
+        if self.l > self.r {
+            std::mem::swap(&mut self.l, &mut self.r);
+            if *edges & (EDGE_L | EDGE_R) != 0 {
+                *edges ^= EDGE_L | EDGE_R;
+            }
+        }
+        if self.t > self.b {
+            std::mem::swap(&mut self.t, &mut self.b);
+            if *edges & (EDGE_T | EDGE_B) != 0 {
+                *edges ^= EDGE_T | EDGE_B;
+            }
+        }
+    }
+
+    /// Partie de la sélection sous `p` : None = dehors, Some(0) = intérieur, sinon bords.
+    fn hit(&self, p: (f64, f64), tol: f64) -> Option<u8> {
+        if p.0 < self.l - tol || p.0 > self.r + tol || p.1 < self.t - tol || p.1 > self.b + tol {
+            return None;
+        }
+        // Sur une petite sélection, on garde de quoi saisir l'intérieur.
+        let tx = tol.min((self.r - self.l) / 3.0);
+        let ty = tol.min((self.b - self.t) / 3.0);
+        let mut e = 0;
+        if p.0 < self.l + tx {
+            e |= EDGE_L;
+        } else if p.0 > self.r - tx {
+            e |= EDGE_R;
+        }
+        if p.1 < self.t + ty {
+            e |= EDGE_T;
+        } else if p.1 > self.b - ty {
+            e |= EDGE_B;
+        }
+        Some(e)
+    }
+
+    /// Cale la sélection sur des pixels entiers (ceux qui seront capturés).
+    fn snap(&mut self) {
+        self.l = self.l.floor();
+        self.t = self.t.floor();
+        self.r = self.r.ceil();
+        self.b = self.b.ceil();
+    }
+}
+
+fn edge_cursor(edges: u8) -> CursorIcon {
+    match edges {
+        0 => CursorIcon::Move,
+        e if e == EDGE_L | EDGE_T => CursorIcon::NwResize,
+        e if e == EDGE_R | EDGE_T => CursorIcon::NeResize,
+        e if e == EDGE_L | EDGE_B => CursorIcon::SwResize,
+        e if e == EDGE_R | EDGE_B => CursorIcon::SeResize,
+        EDGE_L => CursorIcon::WResize,
+        EDGE_R => CursorIcon::EResize,
+        EDGE_T => CursorIcon::NResize,
+        _ => CursorIcon::SResize,
+    }
+}
+
+enum GrabKind {
+    /// Nouveau tracé depuis `anchor` ; `had_sel` : une sélection existait avant le clic.
+    New { anchor: (f64, f64), had_sel: bool },
+    Move,
+    Resize(u8),
+}
+
+/// Bouton gauche enfoncé.
+struct Grab {
+    kind: GrabKind,
+    press: (f64, f64),
+    moved: bool,
 }
 
 enum Outcome {
@@ -169,7 +307,21 @@ struct App {
     pointer: Option<ThemedPointer>,
     keyboard: Option<wl_keyboard::WlKeyboard>,
     hover: Option<(usize, f64, f64)>,
-    drag: Option<Drag>,
+    sel: Option<Sel>,
+    grab: Option<Grab>,
+    /// Espace maintenue : le tracé en cours se déplace au lieu de s'agrandir.
+    space_held: bool,
+    shift_held: bool,
+    ctrl_held: bool,
+    /// Instant (ms, horloge du compositeur) d'un clic simple dans la sélection, pour le double-clic.
+    last_tap: Option<u32>,
+    /// Curseur affiché (None = à redéfinir, p. ex. après une entrée du pointeur).
+    cursor: Option<CursorIcon>,
+    /// Répétition clavier (wl_keyboard.repeat_info) : délai et intervalle.
+    repeat_delay: Duration,
+    repeat_interval: Option<Duration>,
+    /// Touche fléchée maintenue et prochaine répétition.
+    repeat: Option<(u32, Instant)>,
     outcome: Option<Outcome>,
 }
 
@@ -291,20 +443,114 @@ impl App {
         }
     }
 
-    fn drag_rect(&self, d: &Drag) -> (u32, u32, u32, u32) {
-        let cap = &self.caps[self.overlays[d.ov].cap];
-        let clamp = |v: f64, max: u32| v.max(0.0).min(max as f64);
-        let x0 = clamp(d.start.0.min(d.cur.0), cap.width).floor() as u32;
-        let y0 = clamp(d.start.1.min(d.cur.1), cap.height).floor() as u32;
-        let x1 = clamp(d.start.0.max(d.cur.0), cap.width).ceil() as u32;
-        let y1 = clamp(d.start.1.max(d.cur.1), cap.height).ceil() as u32;
+    /// Dimensions (en pixels de capture) de l'écran de l'overlay `ov`.
+    fn screen_size(&self, ov: usize) -> (f64, f64) {
+        let cap = &self.caps[self.overlays[ov].cap];
+        (cap.width as f64, cap.height as f64)
+    }
+
+    fn sel_rect(&self, s: &Sel) -> (u32, u32, u32, u32) {
+        let (cw, ch) = self.screen_size(s.ov);
+        let x0 = s.l.clamp(0.0, cw).floor() as u32;
+        let y0 = s.t.clamp(0.0, ch).floor() as u32;
+        let x1 = s.r.clamp(0.0, cw).ceil() as u32;
+        let y1 = s.b.clamp(0.0, ch).ceil() as u32;
         (x0, y0, x1 - x0, y1 - y0)
     }
 
+    /// Valide la sélection courante.
+    fn confirm(&mut self) {
+        if let Some(s) = self.sel {
+            let (x, y, w, h) = self.sel_rect(&s);
+            if w > 0 && h > 0 {
+                self.outcome = Some(Outcome::Region { cap: self.overlays[s.ov].cap, x, y, w, h });
+            }
+        }
+    }
+
+    /// Abandonne la sélection (et le tracé en cours) ; renvoie false s'il n'y avait rien.
+    fn clear_selection(&mut self, qh: &QueueHandle<Self>) -> bool {
+        self.grab = None;
+        self.last_tap = None;
+        match self.sel.take() {
+            Some(s) => {
+                self.request_redraw(s.ov, qh);
+                true
+            }
+            None => false,
+        }
+    }
+
+    fn wanted_cursor(&self) -> CursorIcon {
+        if let Some(g) = &self.grab {
+            return match g.kind {
+                _ if self.space_held => CursorIcon::Move,
+                GrabKind::Move => CursorIcon::Move,
+                GrabKind::Resize(e) => edge_cursor(e),
+                GrabKind::New { .. } => CursorIcon::Crosshair,
+            };
+        }
+        if let (Some((i, x, y)), Some(s)) = (self.hover, self.sel)
+            && s.ov == i
+            && let Some(e) = s.hit((x, y), HANDLE_TOL * self.overlays[i].scale)
+        {
+            return edge_cursor(e);
+        }
+        CursorIcon::Crosshair
+    }
+
+    fn update_cursor(&mut self, conn: &Connection) {
+        let icon = self.wanted_cursor();
+        if self.cursor != Some(icon)
+            && let Some(p) = &self.pointer
+            && p.set_cursor(conn, icon).is_ok()
+        {
+            self.cursor = Some(icon);
+        }
+    }
+
+    /// Flèche : déplace la sélection (Maj : par 10 px) ; avec Ctrl, la redimensionne.
+    fn nudge(&mut self, key: u32, qh: &QueueHandle<Self>) {
+        let Some(mut s) = self.sel.filter(|_| self.grab.is_none()) else { return };
+        let step = if self.shift_held { 10.0 } else { 1.0 };
+        let (dx, dy) = match key {
+            KEY_LEFT => (-step, 0.0),
+            KEY_RIGHT => (step, 0.0),
+            KEY_UP => (0.0, -step),
+            KEY_DOWN => (0.0, step),
+            _ => return,
+        };
+        let (cw, ch) = self.screen_size(s.ov);
+        if self.ctrl_held {
+            s.r = (s.r + dx).clamp(s.l + 1.0, cw);
+            s.b = (s.b + dy).clamp(s.t + 1.0, ch);
+        } else {
+            s.translate(dx, dy, cw, ch);
+        }
+        self.sel = Some(s);
+        self.request_redraw(s.ov, qh);
+    }
+
+    /// Prochaine échéance de répétition clavier, pour borner l'attente d'événements.
+    fn repeat_timeout(&self) -> Option<Duration> {
+        self.repeat.map(|(_, next)| next.saturating_duration_since(Instant::now()))
+    }
+
+    fn tick_repeat(&mut self, qh: &QueueHandle<Self>) {
+        let (Some((key, next)), Some(interval)) = (self.repeat, self.repeat_interval) else { return };
+        let now = Instant::now();
+        if now >= next {
+            self.nudge(key, qh);
+            self.repeat = Some((key, now + interval));
+        }
+    }
+
     fn draw(&mut self, i: usize, qh: &QueueHandle<Self>) {
-        let rect = self.drag.as_ref().filter(|d| d.ov == i).map(|d| self.drag_rect(d));
-        let hover = self.hover.filter(|h| h.0 == i && self.drag.is_none());
+        let rect = self.sel.filter(|s| s.ov == i).map(|s| self.sel_rect(&s));
+        let editing = self.grab.is_none();
+        let hover = self.hover.filter(|h| h.0 == i && self.sel.is_none());
         let ov = &self.overlays[i];
+        let ui_scale = ov.scale;
         let cap = &self.caps[ov.cap];
         let (w, h) = (cap.width as i32, cap.height as i32);
         let pool = self.ov_pool.as_mut().unwrap();
@@ -339,6 +585,16 @@ impl App {
             fill(rx - 2, ry + rh, rx + rw + 2, ry + rh + 2, ACCENT);
             fill(rx - 2, ry, rx, ry + rh, ACCENT);
             fill(rx + rw, ry, rx + rw + 2, ry + rh, ACCENT);
+            // Poignées aux coins et au milieu des bords, une fois le tracé terminé.
+            if editing {
+                let hs = (3.0 * ui_scale).round() as i32;
+                let (l, t, r, b) = (rx - 1, ry - 1, rx + rw, ry + rh);
+                let (mx, my) = (rx + rw / 2, ry + rh / 2);
+                for (cx, cy) in [(l, t), (mx, t), (r, t), (l, my), (r, my), (l, b), (mx, b), (r, b)] {
+                    fill(cx - hs - 1, cy - hs - 1, cx + hs + 2, cy + hs + 2, LABEL_BG);
+                    fill(cx - hs, cy - hs, cx + hs + 1, cy + hs + 1, ACCENT);
+                }
+            }
             // Étiquette « L x H » sous la sélection (au-dessus si pas la place).
             let text = format!("{rw} x {rh}");
             let sc = 2;
@@ -452,24 +708,52 @@ impl SeatHandler for App {
 struct KbData;
 
 impl Dispatch2<wl_keyboard::WlKeyboard, App> for KbData {
-    fn event(&self, app: &mut App, _: &wl_keyboard::WlKeyboard, event: wl_keyboard::Event, _: &Connection, qh: &QueueHandle<App>) {
-        let wl_keyboard::Event::Key { key, state: WEnum::Value(wl_keyboard::KeyState::Pressed), .. } = event else {
-            return;
+    fn event(&self, app: &mut App, _: &wl_keyboard::WlKeyboard, event: wl_keyboard::Event, conn: &Connection, qh: &QueueHandle<App>) {
+        let (key, state) = match event {
+            wl_keyboard::Event::Key { key, state: WEnum::Value(state), .. } => (key, state),
+            wl_keyboard::Event::RepeatInfo { rate, delay } => {
+                app.repeat_delay = Duration::from_millis(delay.max(0) as u64);
+                app.repeat_interval = (rate > 0).then(|| Duration::from_millis(1000 / rate as u64));
+                return;
+            }
+            wl_keyboard::Event::Leave { .. } => {
+                app.repeat = None;
+                app.space_held = false;
+                app.shift_held = false;
+                app.ctrl_held = false;
+                return;
+            }
+            _ => return,
         };
+        let pressed = state == wl_keyboard::KeyState::Pressed;
         match key {
-            KEY_ESC => {
-                if let Some(d) = app.drag.take() {
-                    app.request_redraw(d.ov, qh);
-                } else {
+            KEY_SPACE => app.space_held = pressed,
+            KEY_LSHIFT | KEY_RSHIFT => app.shift_held = pressed,
+            KEY_LCTRL | KEY_RCTRL => app.ctrl_held = pressed,
+            KEY_LEFT | KEY_RIGHT | KEY_UP | KEY_DOWN => {
+                if pressed {
+                    app.nudge(key, qh);
+                    app.repeat = Some((key, Instant::now() + app.repeat_delay));
+                } else if app.repeat.is_some_and(|(k, _)| k == key) {
+                    app.repeat = None;
+                }
+            }
+            KEY_ESC if pressed => {
+                if !app.clear_selection(qh) {
                     app.outcome = Some(Outcome::Cancel);
                 }
             }
-            KEY_ENTER | KEY_KPENTER => {
-                let ov = app.hover.map(|h| h.0).unwrap_or(0);
-                app.finish_full_output(ov);
+            KEY_ENTER | KEY_KPENTER if pressed => {
+                if app.sel.is_some() {
+                    app.confirm();
+                } else {
+                    let ov = app.hover.map(|h| h.0).unwrap_or(0);
+                    app.finish_full_output(ov);
+                }
             }
             _ => {}
         }
+        app.update_cursor(conn);
     }
 }
 
@@ -478,13 +762,14 @@ impl PointerHandler for App {
         use PointerEventKind::*;
         for ev in events {
             let Some(i) = self.overlay_of(&ev.surface) else { continue };
-            let s = self.overlays[i].scale;
-            let pos = (ev.position.0 * s, ev.position.1 * s);
+            let scale = self.overlays[i].scale;
+            let (cw, ch) = self.screen_size(i);
+            // Pendant un glisser (grab implicite), le pointeur peut sortir de la surface :
+            // on ramène la position dans l'écran.
+            let pos = ((ev.position.0 * scale).clamp(0.0, cw), (ev.position.1 * scale).clamp(0.0, ch));
             match ev.kind {
                 Enter { .. } => {
-                    if let Some(p) = &self.pointer {
-                        let _ = p.set_cursor(conn, CursorIcon::Crosshair);
-                    }
+                    self.cursor = None;
                     self.hover = Some((i, pos.0, pos.1));
                     self.request_redraw(i, qh);
                 }
@@ -493,37 +778,82 @@ impl PointerHandler for App {
                     self.request_redraw(i, qh);
                 }
                 Motion { .. } => {
+                    let prev = self.hover.filter(|h| h.0 == i).map(|h| (h.1, h.2));
                     self.hover = Some((i, pos.0, pos.1));
-                    if let Some(d) = self.drag.as_mut().filter(|d| d.ov == i) {
-                        d.cur = pos;
+                    if let (Some(g), Some(s)) = (self.grab.as_mut(), self.sel.as_mut().filter(|s| s.ov == i)) {
+                        let (dx, dy) = prev.map_or((0.0, 0.0), |p| (pos.0 - p.0, pos.1 - p.1));
+                        if (pos.0 - g.press.0).hypot(pos.1 - g.press.1) > 3.0 * scale {
+                            g.moved = true;
+                        }
+                        match &mut g.kind {
+                            // Espace maintenue : on translate le rectangle sans sortir de l'écran.
+                            GrabKind::New { anchor, .. } if self.space_held => {
+                                let (dx, dy) = s.translate(dx, dy, cw, ch);
+                                *anchor = (anchor.0 + dx, anchor.1 + dy);
+                            }
+                            GrabKind::Resize(_) if self.space_held => {
+                                s.translate(dx, dy, cw, ch);
+                            }
+                            GrabKind::Move => {
+                                s.translate(dx, dy, cw, ch);
+                            }
+                            GrabKind::New { anchor, .. } => *s = Sel::span(i, *anchor, pos),
+                            GrabKind::Resize(edges) => s.resize(edges, pos),
+                        }
                     }
                     self.request_redraw(i, qh);
                 }
-                Press { button: BTN_LEFT, .. } => {
-                    self.drag = Some(Drag { ov: i, start: pos, cur: pos });
+                Press { button: BTN_LEFT, time, .. } => {
+                    let hit = self.sel.filter(|s| s.ov == i).and_then(|s| s.hit(pos, HANDLE_TOL * scale));
+                    let double = hit == Some(0) && self.last_tap.is_some_and(|t| time.wrapping_sub(t) <= DOUBLE_CLICK_MS);
+                    self.last_tap = None;
+                    let kind = match hit {
+                        _ if double => {
+                            self.confirm();
+                            continue;
+                        }
+                        Some(0) => GrabKind::Move,
+                        Some(e) => GrabKind::Resize(e),
+                        None => {
+                            let old = self.sel.replace(Sel::at(i, pos));
+                            if let Some(o) = old.filter(|o| o.ov != i) {
+                                self.request_redraw(o.ov, qh);
+                            }
+                            GrabKind::New { anchor: pos, had_sel: old.is_some() }
+                        }
+                    };
+                    self.grab = Some(Grab { kind, press: pos, moved: false });
                     self.request_redraw(i, qh);
                 }
                 Press { button: BTN_RIGHT, .. } => {
-                    if let Some(d) = self.drag.take() {
-                        self.request_redraw(d.ov, qh);
-                    } else {
+                    if !self.clear_selection(qh) {
                         self.outcome = Some(Outcome::Cancel);
                     }
                 }
-                Release { button: BTN_LEFT, .. } => {
-                    if let Some(d) = self.drag.take() {
-                        let (x, y, w, h) = self.drag_rect(&d);
-                        if w >= 3 && h >= 3 {
-                            self.outcome = Some(Outcome::Region { cap: self.overlays[d.ov].cap, x, y, w, h });
-                        } else {
-                            // Simple clic : écran entier sous le pointeur.
-                            self.finish_full_output(d.ov);
+                Release { button: BTN_LEFT, time, .. } => {
+                    let Some(g) = self.grab.take() else { continue };
+                    let Some(mut s) = self.sel else { continue };
+                    s.snap();
+                    self.sel = Some(s);
+                    let (_, _, w, h) = self.sel_rect(&s);
+                    match g.kind {
+                        GrabKind::New { had_sel, .. } if w < 3 || h < 3 => {
+                            self.sel = None;
+                            // Simple clic : écran entier sous le pointeur
+                            // (ou simple abandon s'il y avait déjà une sélection).
+                            if !had_sel {
+                                self.finish_full_output(s.ov);
+                            }
                         }
+                        GrabKind::Move if !g.moved => self.last_tap = Some(time),
+                        _ => {}
                     }
+                    self.request_redraw(s.ov, qh);
                 }
                 _ => {}
             }
         }
+        self.update_cursor(conn);
     }
 }
 
@@ -647,6 +977,34 @@ fn notify(summary: &str, body: &str, icon: Option<&Path>) {
 
 // ───────────────────────────── main ─────────────────────────────
 
+/// Comme `blocking_dispatch`, mais rend la main au bout de `timeout` (None = sans limite).
+fn dispatch_timeout(conn: &Connection, queue: &mut EventQueue<App>, app: &mut App, timeout: Option<Duration>) -> Result<(), String> {
+    let err = |e: &dyn std::fmt::Display| e.to_string();
+    if queue.dispatch_pending(app).map_err(|e| err(&e))? > 0 {
+        return Ok(());
+    }
+    conn.flush().map_err(|e| err(&e))?;
+    if let Some(guard) = queue.prepare_read() {
+        let fd = guard.connection_fd();
+        let mut fds = [PollFd::new(&fd, PollFlags::IN | PollFlags::ERR)];
+        let ts = timeout.map(|d| Timespec { tv_sec: d.as_secs() as _, tv_nsec: d.subsec_nanos() as _ });
+        let ready = match poll(&mut fds, ts.as_ref()) {
+            Ok(n) => n,
+            Err(Errno::INTR) => 0,
+            Err(e) => return Err(e.to_string()),
+        };
+        if ready > 0 {
+            match guard.read() {
+                Ok(_) => {}
+                Err(WaylandError::Io(e)) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                Err(e) => return Err(e.to_string()),
+            }
+        }
+    }
+    queue.dispatch_pending(app).map_err(|e| err(&e))?;
+    Ok(())
+}
+
 fn run(opts: &Options) -> Result<bool, String> {
     if opts.delay > 0 {
         thread::sleep(Duration::from_secs(opts.delay));
@@ -676,7 +1034,16 @@ fn run(opts: &Options) -> Result<bool, String> {
         pointer: None,
         keyboard: None,
         hover: None,
-        drag: None,
+        sel: None,
+        grab: None,
+        space_held: false,
+        shift_held: false,
+        ctrl_held: false,
+        last_tap: None,
+        cursor: None,
+        repeat_delay: Duration::from_millis(600),
+        repeat_interval: Some(Duration::from_millis(40)),
+        repeat: None,
         outcome: None,
     };
     queue.roundtrip(&mut app).map_err(|e| e.to_string())?;
@@ -730,7 +1097,9 @@ fn run(opts: &Options) -> Result<bool, String> {
             app.overlays.push(Overlay { layer, cap: ci, scale: 1.0, configured: false, dirty: true, frame_pending: false, dimmed });
         }
         while app.outcome.is_none() {
-            queue.blocking_dispatch(&mut app).map_err(|e| e.to_string())?;
+            let timeout = app.repeat_timeout();
+            dispatch_timeout(&conn, &mut queue, &mut app, timeout)?;
+            app.tick_repeat(&qh);
         }
         // Retire l'overlay avant d'écrire / notifier.
         app.overlays.clear();
@@ -798,5 +1167,54 @@ fn main() {
             eprintln!("pishot : {e}");
             std::process::exit(2);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sel(l: f64, t: f64, r: f64, b: f64) -> Sel {
+        Sel { ov: 0, l, t, r, b }
+    }
+
+    #[test]
+    fn translate_stays_on_screen() {
+        let mut s = sel(10.0, 10.0, 110.0, 60.0);
+        assert_eq!(s.translate(-50.0, 5.0, 200.0, 100.0), (-10.0, 5.0));
+        assert_eq!((s.l, s.r, s.t, s.b), (0.0, 100.0, 15.0, 65.0));
+        assert_eq!(s.translate(500.0, 500.0, 200.0, 100.0), (100.0, 35.0));
+        assert_eq!((s.r, s.b), (200.0, 100.0));
+    }
+
+    #[test]
+    fn translate_full_screen_selection_does_not_panic() {
+        let mut s = sel(0.0, 0.0, 200.0, 100.0);
+        assert_eq!(s.translate(7.0, -7.0, 200.0, 100.0), (0.0, 0.0));
+    }
+
+    #[test]
+    fn resize_flips_edge_when_crossing() {
+        let mut s = sel(10.0, 10.0, 50.0, 50.0);
+        let mut e = EDGE_R | EDGE_B;
+        s.resize(&mut e, (5.0, 30.0));
+        assert_eq!((s.l, s.t, s.r, s.b), (5.0, 10.0, 10.0, 30.0));
+        assert_eq!(e, EDGE_L | EDGE_B);
+        // On continue de tirer le même bord (devenu gauche).
+        s.resize(&mut e, (2.0, 30.0));
+        assert_eq!((s.l, s.r), (2.0, 10.0));
+    }
+
+    #[test]
+    fn hit_zones() {
+        let s = sel(100.0, 100.0, 300.0, 200.0);
+        assert_eq!(s.hit((50.0, 150.0), 8.0), None);
+        assert_eq!(s.hit((200.0, 150.0), 8.0), Some(0));
+        assert_eq!(s.hit((95.0, 97.0), 8.0), Some(EDGE_L | EDGE_T));
+        assert_eq!(s.hit((304.0, 150.0), 8.0), Some(EDGE_R));
+        assert_eq!(s.hit((200.0, 205.0), 8.0), Some(EDGE_B));
+        // Petite sélection : l'intérieur reste saisissable.
+        let small = sel(100.0, 100.0, 109.0, 109.0);
+        assert_eq!(small.hit((104.5, 104.5), 8.0), Some(0));
     }
 }

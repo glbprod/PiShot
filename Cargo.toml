@@ -8,6 +8,7 @@ repository = "https://github.com/glbprod/PiShot"
 
 [dependencies]
 png = "0.18"
+rustix = { version = "1", features = ["event"] }
 smithay-client-toolkit = { version = "0.21", default-features = false }
 wayland-client = "0.31"
 wayland-protocols-wlr = { version = "0.3", features = ["client"] }
