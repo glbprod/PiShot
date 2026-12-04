@@ -85,6 +85,8 @@ struct Options {
     clipboard: bool,
     save: bool,
     notify: bool,
+    /// Capturer dès le relâchement du bouton, sans étape d'ajustement.
+    quick: bool,
 }
 
 const USAGE: &str = "\
@@ -93,6 +95,7 @@ pishot — capture d'écran (sélection par défaut)
 Usage : pishot [options]
 
   -f, --full          écran(s) entier(s), sans sélection
+  -q, --quick         capturer dès le relâchement (pas d'ajustement)
   -o, --output FICH   enregistrer dans FICH (« - » = sortie standard)
   -d, --delay N       attendre N secondes avant la capture
       --no-clip       ne pas copier dans le presse-papiers
@@ -109,7 +112,7 @@ Sélection : glisser à la souris (Espace maintenue = déplacer le tracé)
 Dossier   : $PISHOT_DIR, sinon ~/Partage/Captures";
 
 fn parse_args() -> Result<Options, String> {
-    let mut o = Options { full: false, output: None, delay: 0, clipboard: true, save: true, notify: true };
+    let mut o = Options { full: false, output: None, delay: 0, clipboard: true, save: true, notify: true, quick: false };
     let mut args = env::args().skip(1);
     while let Some(a) = args.next() {
         match a.as_str() {
@@ -121,6 +124,7 @@ fn parse_args() -> Result<Options, String> {
             "--no-clip" => o.clipboard = false,
             "--no-save" => o.save = false,
             "--no-notify" => o.notify = false,
+            "-q" | "--quick" => o.quick = true,
             "-h" | "--help" => {
                 println!("{USAGE}");
                 std::process::exit(0);
@@ -322,6 +326,8 @@ struct App {
     repeat_interval: Option<Duration>,
     /// Touche fléchée maintenue et prochaine répétition.
     repeat: Option<(u32, Instant)>,
+    /// --quick : le tracé est capturé dès le relâchement.
+    quick: bool,
     outcome: Option<Outcome>,
 }
 
@@ -845,6 +851,7 @@ impl PointerHandler for App {
                                 self.finish_full_output(s.ov);
                             }
                         }
+                        GrabKind::New { .. } if self.quick => self.confirm(),
                         GrabKind::Move if !g.moved => self.last_tap = Some(time),
                         _ => {}
                     }
@@ -1044,6 +1051,7 @@ fn run(opts: &Options) -> Result<bool, String> {
         repeat_delay: Duration::from_millis(600),
         repeat_interval: Some(Duration::from_millis(40)),
         repeat: None,
+        quick: opts.quick,
         outcome: None,
     };
     queue.roundtrip(&mut app).map_err(|e| e.to_string())?;

@@ -17,6 +17,7 @@ press Enter — done. The PNG is saved and copied to the clipboard.
 pishot [options]
 
   -f, --full          whole screen(s), no selection
+  -q, --quick         capture as soon as the button is released (no adjusting)
   -o, --output FILE   write to FILE ("-" = stdout)
   -d, --delay N       wait N seconds before capturing
       --no-clip       don't copy to the clipboard
@@ -56,6 +57,9 @@ when labwc runs with `-m`, which merges the system file):
 <keyboard>
   <keybind key="Print">
     <action name="Execute" command="/home/USER/.local/bin/pishot" />
+  </keybind>
+  <keybind key="S-Print">
+    <action name="Execute" command="/home/USER/.local/bin/pishot --quick" />
   </keybind>
   <keybind key="C-Print">
     <action name="Execute" command="/home/USER/.local/bin/pishot --full" />
