@@ -991,6 +991,15 @@ fn notify(summary: &str, body: &str, icon: Option<&Path>) {
     let _ = cmd.arg(summary).arg(body).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
 }
 
+/// Signale un échec à l'écran : lancé depuis un raccourci, pishot n'a pas de terminal.
+fn notify_error(body: &str) {
+    let _ = Command::new("notify-send")
+        .args(["-a", "PiShot", "-u", "critical", "-i", "dialog-error", "Capture d'écran impossible", body])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
+}
+
 // ───────────────────────────── main ─────────────────────────────
 
 /// Comme `blocking_dispatch`, mais rend la main au bout de `timeout` (None = sans limite).
@@ -1177,11 +1186,28 @@ fn main() {
             std::process::exit(2);
         }
     };
+    if opts.notify {
+        let default_hook = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            default_hook(info);
+            let msg = info
+                .payload()
+                .downcast_ref::<&str>()
+                .copied()
+                .or_else(|| info.payload().downcast_ref::<String>().map(String::as_str))
+                .unwrap_or("erreur inconnue");
+            let at = info.location().map(|l| format!(" ({}:{})", l.file(), l.line())).unwrap_or_default();
+            notify_error(&format!("pishot a planté : {msg}{at}\nDétails : journalctl -t pishot"));
+        }));
+    }
     match run(&opts) {
         Ok(true) => {}
         Ok(false) => std::process::exit(1),
         Err(e) => {
             eprintln!("pishot : {e}");
+            if opts.notify {
+                notify_error(&e);
+            }
             std::process::exit(2);
         }
     }

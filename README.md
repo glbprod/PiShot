@@ -39,7 +39,8 @@ pishot [options]
 
 Files go to `$PISHOT_DIR`, or `~/Partage/Captures` by default, named
 `capture_YYYY-MM-DD_HH-MM-SS.png`. Clipboard uses `wl-copy` (package `wl-clipboard`),
-notifications use `notify-send` — both optional.
+notifications use `notify-send` — both optional. Errors and crashes are also reported
+with a notification (unless `--no-notify`), since a keybinding has no terminal to show them.
 
 ## Build & install
 
