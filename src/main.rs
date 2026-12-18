@@ -442,7 +442,7 @@ impl App {
     }
 
     fn request_redraw(&mut self, i: usize, qh: &QueueHandle<Self>) {
-        let ov = &mut self.overlays[i];
+        let Some(ov) = self.overlays.get_mut(i) else { return };
         ov.dirty = true;
         if ov.configured && !ov.frame_pending {
             self.draw(i, qh);
@@ -498,7 +498,8 @@ impl App {
         }
         if let (Some((i, x, y)), Some(s)) = (self.hover, self.sel)
             && s.ov == i
-            && let Some(e) = s.hit((x, y), HANDLE_TOL * self.overlays[i].scale)
+            && let Some(ov) = self.overlays.get(i)
+            && let Some(e) = s.hit((x, y), HANDLE_TOL * ov.scale)
         {
             return edge_cursor(e);
         }
@@ -506,6 +507,10 @@ impl App {
     }
 
     fn update_cursor(&mut self, conn: &Connection) {
+        // Sélection terminée : les overlays sont retirés, il n'y a plus rien à afficher.
+        if self.outcome.is_some() {
+            return;
+        }
         let icon = self.wanted_cursor();
         if self.cursor != Some(icon)
             && let Some(p) = &self.pointer
@@ -731,6 +736,10 @@ impl Dispatch2<wl_keyboard::WlKeyboard, App> for KbData {
             }
             _ => return,
         };
+        // Sélection terminée (overlays retirés) : on ignore les touches encore en file.
+        if app.outcome.is_some() {
+            return;
+        }
         let pressed = state == wl_keyboard::KeyState::Pressed;
         match key {
             KEY_SPACE => app.space_held = pressed,
