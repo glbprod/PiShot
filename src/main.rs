@@ -153,6 +153,8 @@ struct Capture {
     stride: u32,
     format: Option<wl_shm::Format>,
     y_invert: bool,
+    /// Rotation / miroir de l'écran : la capture arrive dans le sens physique de la dalle.
+    transform: wl_output::Transform,
     buffer: Option<Buffer>,
     /// Pixels 0xAARRGGBB, ligne par ligne.
     pixels: Vec<u32>,
@@ -433,7 +435,10 @@ impl App {
                 px.push(v | 0xFF000000);
             }
         }
+        let (px, w, h) = to_logical(&px, w, h, cap.transform);
         cap.pixels = px;
+        cap.width = w as u32;
+        cap.height = h as u32;
         cap.state = CapState::Done;
     }
 
@@ -646,6 +651,41 @@ impl App {
         let c = &self.caps[cap];
         self.outcome = Some(Outcome::Region { cap, x: 0, y: 0, w: c.width, h: c.height });
     }
+}
+
+/// Remet une capture (sens physique de la dalle) dans le sens affiché à l'écran.
+///
+/// Le compositeur dessine le bureau dans la dalle en lui appliquant la transformation de
+/// la sortie (90 = un quart de tour dans le sens antihoraire, « flipped » = miroir
+/// horizontal appliqué d'abord) ; on applique l'inverse.
+fn to_logical(px: &[u32], bw: usize, bh: usize, t: wl_output::Transform) -> (Vec<u32>, usize, usize) {
+    use wl_output::Transform as T;
+    let (quarter, flipped) = match t {
+        T::Normal => return (px.to_vec(), bw, bh),
+        T::_90 => (1, false),
+        T::_180 => (2, false),
+        T::_270 => (3, false),
+        T::Flipped => (0, true),
+        T::Flipped90 => (1, true),
+        T::Flipped180 => (2, true),
+        T::Flipped270 => (3, true),
+        _ => return (px.to_vec(), bw, bh),
+    };
+    let (lw, lh) = if quarter % 2 == 1 { (bh, bw) } else { (bw, bh) };
+    let mut out = Vec::with_capacity(lw * lh);
+    for y in 0..lh {
+        for x in 0..lw {
+            let x = if flipped { lw - 1 - x } else { x };
+            let (sx, sy) = match quarter {
+                0 => (x, y),
+                1 => (y, bh - 1 - x),
+                2 => (bw - 1 - x, bh - 1 - y),
+                _ => (bw - 1 - y, x),
+            };
+            out.push(px[sy * bw + sx]);
+        }
+    }
+    (out, lw, lh)
 }
 
 // ───────────────────────────── handlers SCTK ─────────────────────────────
@@ -1092,6 +1132,7 @@ fn run(opts: &Options) -> Result<bool, String> {
             stride: 0,
             format: None,
             y_invert: false,
+            transform: info.as_ref().map(|i| i.transform).unwrap_or(wl_output::Transform::Normal),
             buffer: None,
             pixels: Vec::new(),
             state: CapState::Pending,
@@ -1246,6 +1287,22 @@ mod tests {
         // On continue de tirer le même bord (devenu gauche).
         s.resize(&mut e, (2.0, 30.0));
         assert_eq!((s.l, s.r), (2.0, 10.0));
+    }
+
+    #[test]
+    fn to_logical_orientations() {
+        use wl_output::Transform as T;
+        // Dalle 3 × 2 :  a b c
+        //                d e f
+        let px: Vec<u32> = (0..6).collect();
+        let (n, w, h) = to_logical(&px, 3, 2, T::Normal);
+        assert_eq!((n, w, h), (px.clone(), 3, 2));
+        // Un quart de tour dans un sens, puis dans l'autre.
+        assert_eq!(to_logical(&px, 3, 2, T::_90), (vec![3, 0, 4, 1, 5, 2], 2, 3));
+        assert_eq!(to_logical(&px, 3, 2, T::_270), (vec![2, 5, 1, 4, 0, 3], 2, 3));
+        assert_eq!(to_logical(&px, 3, 2, T::_180), (vec![5, 4, 3, 2, 1, 0], 3, 2));
+        assert_eq!(to_logical(&px, 3, 2, T::Flipped), (vec![2, 1, 0, 5, 4, 3], 3, 2));
+        assert_eq!(to_logical(&px, 3, 2, T::Flipped90), (vec![0, 3, 1, 4, 2, 5], 2, 3));
     }
 
     #[test]

@@ -74,7 +74,7 @@ Then `labwc --reconfigure`.
 
 - Requires `wlr-screencopy-unstable-v1` and `wlr-layer-shell` (labwc, sway, Hyprland, river…).
   GNOME and KDE are not supported.
-- Rotated outputs and fractional scaling are not handled yet. Integer HiDPI scales are supported.
+- Fractional scaling is not handled yet. Integer HiDPI scales and rotated or flipped outputs are supported.
 - `--full` with several monitors assumes the same scale on every output.
 
 ## License
