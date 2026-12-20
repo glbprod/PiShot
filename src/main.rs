@@ -1,8 +1,9 @@
 //! PiShot — capture d'écran Wayland (wlroots/labwc), sélection rectangulaire par défaut.
 //!
 //! Capture native via wlr-screencopy, écran figé pendant la sélection (overlay layer-shell),
-//! puis PNG enregistré + copié dans le presse-papiers (wl-copy).
+//! puis PNG enregistré + copié dans le presse-papiers (image et chemin du fichier).
 
+mod clip;
 mod font;
 
 use std::{
@@ -1010,7 +1011,18 @@ fn default_path() -> PathBuf {
     path
 }
 
-fn copy_to_clipboard(png: &[u8]) -> Result<(), String> {
+/// Copie l'image et, s'il y a un fichier, son chemin. Sans wlr-data-control,
+/// repli sur wl-copy (chemin seul s'il y a un fichier, sinon l'image).
+fn copy_to_clipboard(png: &[u8], path: Option<&Path>, data_control: bool) -> Result<(), String> {
+    if data_control {
+        return clip::spawn(png, path);
+    }
+    if let Some(p) = path {
+        let mut child = Command::new("wl-copy").stdin(Stdio::piped()).spawn().map_err(|e| format!("wl-copy : {e}"))?;
+        child.stdin.take().unwrap().write_all(p.as_os_str().as_encoded_bytes()).map_err(|e| e.to_string())?;
+        child.wait().map_err(|e| e.to_string())?;
+        return Ok(());
+    }
     let mut child = Command::new("wl-copy")
         .args(["--type", "image/png"])
         .stdin(Stdio::piped())
@@ -1078,6 +1090,7 @@ fn run(opts: &Options) -> Result<bool, String> {
     let conn = Connection::connect_to_env().map_err(|e| format!("pas de session Wayland : {e}"))?;
     let (globals, mut queue) = registry_queue_init::<App>(&conn).map_err(|e| e.to_string())?;
     let qh = queue.handle();
+    let data_control = globals.contents().with_list(|l| l.iter().any(|g| g.interface == clip::MANAGER));
 
     let compositor = CompositorState::bind(&globals, &qh).map_err(|_| "wl_compositor absent")?;
     let shm = Shm::bind(&globals, &qh).map_err(|_| "wl_shm absent")?;
@@ -1184,7 +1197,7 @@ fn run(opts: &Options) -> Result<bool, String> {
         Some("-") => std::io::stdout().write_all(&png).map_err(|e| e.to_string())?,
         Some(p) => {
             std::fs::write(p, &png).map_err(|e| format!("{p} : {e}"))?;
-            saved = Some(PathBuf::from(p));
+            saved = Some(std::fs::canonicalize(p).unwrap_or_else(|_| PathBuf::from(p)));
         }
         None if opts.save => {
             let path = default_path();
@@ -1196,7 +1209,7 @@ fn run(opts: &Options) -> Result<bool, String> {
         }
         None => {}
     }
-    let clipped = opts.clipboard && opts.output.as_deref() != Some("-") && match copy_to_clipboard(&png) {
+    let clipped = opts.clipboard && opts.output.as_deref() != Some("-") && match copy_to_clipboard(&png, saved.as_deref(), data_control) {
         Ok(()) => true,
         Err(e) => {
             eprintln!("pishot : presse-papiers indisponible ({e})");
@@ -1209,7 +1222,11 @@ fn run(opts: &Options) -> Result<bool, String> {
     if opts.notify && opts.output.as_deref() != Some("-") {
         let size = format!("{} × {}", image.width, image.height);
         let body = match (&saved, clipped) {
-            (Some(p), true) => format!("{size} — {}\ncopiée dans le presse-papiers", p.file_name().unwrap().to_string_lossy()),
+            (Some(p), true) => format!(
+                "{size} — {}\n{} dans le presse-papiers",
+                p.file_name().unwrap().to_string_lossy(),
+                if data_control { "chemin et image copiés" } else { "chemin copié" }
+            ),
             (Some(p), false) => format!("{size} — {}", p.file_name().unwrap().to_string_lossy()),
             (None, true) => format!("{size} — copiée dans le presse-papiers"),
             (None, false) => size,
@@ -1220,6 +1237,14 @@ fn run(opts: &Options) -> Result<bool, String> {
 }
 
 fn main() {
+    let mut argv = env::args().skip(1);
+    if argv.next().as_deref() == Some("--serve-clip") {
+        if let Err(e) = clip::serve(argv.next()) {
+            eprintln!("pishot --serve-clip : {e}");
+            std::process::exit(2);
+        }
+        return;
+    }
     let opts = match parse_args() {
         Ok(o) => o,
         Err(e) => {
