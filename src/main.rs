@@ -3,6 +3,7 @@
 //! Capture native via wlr-screencopy, écran figé pendant la sélection (overlay layer-shell),
 //! puis PNG enregistré + copié dans le presse-papiers (image et chemin du fichier).
 
+mod annot;
 mod clip;
 mod font;
 
@@ -43,6 +44,7 @@ use wayland_client::{
     protocol::{wl_keyboard, wl_output, wl_pointer, wl_seat, wl_shm, wl_surface},
     Connection, EventQueue, Proxy, QueueHandle, WEnum, backend::WaylandError,
 };
+use annot::{Button, Toolbar};
 use rustix::{
     event::{poll, PollFd, PollFlags, Timespec},
     io::Errno,
@@ -70,6 +72,12 @@ const KEY_LSHIFT: u32 = 42;
 const KEY_RSHIFT: u32 = 54;
 const KEY_LCTRL: u32 = 29;
 const KEY_RCTRL: u32 = 97;
+const KEY_BACKSPACE: u32 = 14;
+/// Touche P (même place en AZERTY et en QWERTY).
+const KEY_P: u32 = 25;
+/// Touche Z en AZERTY, puis en QWERTY (Ctrl+Z = annuler la dernière zone).
+const KEY_Z_AZERTY: u32 = 17;
+const KEY_Z_QWERTY: u32 = 44;
 /// Délai maximal entre les deux clics d'un double-clic.
 const DOUBLE_CLICK_MS: u32 = 400;
 /// Marge de saisie des bords de la sélection, en pixels logiques.
@@ -108,6 +116,10 @@ Sélection : glisser à la souris (Espace maintenue = déplacer le tracé)
             puis ajuster : bords/coins = redimensionner, intérieur = déplacer,
             flèches = déplacer (Maj : 10 px), Ctrl + flèches = redimensionner
             Entrée ou double-clic dans la sélection = capturer
+Barre     : sous la sélection — ajuster, pixelliser (P), annuler la
+            dernière zone (Retour arrière ou Ctrl+Z), capturer
+            en mode pixellisation : glisser = masquer une zone,
+            Échap ou clic droit = revenir à l'ajustement
             sans sélection : clic simple ou Entrée = écran entier
             Échap ou clic droit = annuler la sélection, puis quitter
 Dossier   : $PISHOT_DIR, sinon ~/Partage/Captures";
@@ -331,6 +343,12 @@ struct App {
     repeat: Option<(u32, Instant)>,
     /// --quick : le tracé est capturé dès le relâchement.
     quick: bool,
+    /// Outil courant : Adjust (ajuster la sélection) ou Pixelate.
+    tool: Button,
+    /// Zones pixellisées, en pixels de capture de leur écran.
+    masks: Vec<Sel>,
+    /// Zone en cours de tracé et son point de départ.
+    mask_drag: Option<(Sel, (f64, f64))>,
     outcome: Option<Outcome>,
 }
 
@@ -484,6 +502,9 @@ impl App {
     fn clear_selection(&mut self, qh: &QueueHandle<Self>) -> bool {
         self.grab = None;
         self.last_tap = None;
+        self.masks.clear();
+        self.mask_drag = None;
+        self.tool = Button::Adjust;
         match self.sel.take() {
             Some(s) => {
                 self.request_redraw(s.ov, qh);
@@ -493,7 +514,60 @@ impl App {
         }
     }
 
+    /// Barre d'outils de l'écran `i`, affichée quand une sélection est posée et qu'on ne
+    /// tire rien (ni en --quick).
+    fn toolbar(&self, i: usize) -> Option<Toolbar> {
+        if self.quick || self.grab.is_some() || self.mask_drag.is_some() || self.outcome.is_some() {
+            return None;
+        }
+        let s = self.sel.filter(|s| s.ov == i)?;
+        let ov = self.overlays.get(i)?;
+        let cap = &self.caps[ov.cap];
+        let (w, h) = (cap.width as i32, cap.height as i32);
+        let (rx, ry, rw, rh) = self.sel_rect(&s);
+        let rect = (rx as i32, ry as i32, rw as i32, rh as i32);
+        let (_, lx, _, lw, _) = label_geom(rect, w, h);
+        Some(Toolbar::place(rect, (w, h), lx + lw, ov.scale))
+    }
+
+    fn set_tool(&mut self, tool: Button, qh: &QueueHandle<Self>) {
+        self.tool = tool;
+        self.mask_drag = None;
+        self.grab = None;
+        self.last_tap = None;
+        if let Some(s) = self.sel {
+            self.request_redraw(s.ov, qh);
+        }
+    }
+
+    /// Retire la dernière zone pixellisée.
+    fn undo(&mut self, qh: &QueueHandle<Self>) {
+        if let Some(m) = self.masks.pop() {
+            self.request_redraw(m.ov, qh);
+        }
+    }
+
+    fn press_button(&mut self, b: Button, qh: &QueueHandle<Self>) {
+        match b {
+            Button::Adjust | Button::Pixelate => self.set_tool(b, qh),
+            Button::Undo => self.undo(qh),
+            Button::Confirm => self.confirm(),
+        }
+    }
+
     fn wanted_cursor(&self) -> CursorIcon {
+        if self.mask_drag.is_some() {
+            return CursorIcon::Crosshair;
+        }
+        if let Some((i, x, y)) = self.hover {
+            if self.grab.is_none() && self.toolbar(i).is_some_and(|tb| tb.contains((x, y))) {
+                return CursorIcon::Default;
+            }
+            if self.tool == Button::Pixelate {
+                let inside = self.sel.is_some_and(|s| s.ov == i && s.hit((x, y), 0.0).is_some());
+                return if inside { CursorIcon::Crosshair } else { CursorIcon::NotAllowed };
+            }
+        }
         if let Some(g) = &self.grab {
             return match g.kind {
                 _ if self.space_held => CursorIcon::Move,
@@ -564,7 +638,11 @@ impl App {
 
     fn draw(&mut self, i: usize, qh: &QueueHandle<Self>) {
         let rect = self.sel.filter(|s| s.ov == i).map(|s| self.sel_rect(&s));
-        let editing = self.grab.is_none();
+        let editing = self.grab.is_none() && self.mask_drag.is_none();
+        let toolbar = self.toolbar(i);
+        let tb_hover = toolbar.as_ref().zip(self.hover.filter(|h| h.0 == i)).and_then(|(tb, h)| tb.button_at((h.1, h.2)));
+        let masks: Vec<Sel> = self.masks.iter().chain(self.mask_drag.iter().map(|m| &m.0)).filter(|m| m.ov == i).copied().collect();
+        let (tool, can_undo, dragging_mask) = (self.tool, !self.masks.is_empty(), self.mask_drag.is_some());
         let hover = self.hover.filter(|h| h.0 == i && self.sel.is_none());
         let ov = &self.overlays[i];
         let ui_scale = ov.scale;
@@ -590,6 +668,21 @@ impl App {
                 let s = (y * w + rx) as usize;
                 px[s..s + rw as usize].copy_from_slice(&cap.pixels[s..s + rw as usize]);
             }
+            // Zones pixellisées, limitées à la sélection comme dans le fichier final.
+            let sel_u = (rx as u32, ry as u32, rw as u32, rh as u32);
+            let block = (annot::BLOCK * ui_scale).round() as usize;
+            for m in &masks {
+                if let Some(r) = clip_mask(m, sel_u) {
+                    annot::pixelate(px, w as usize, r, block);
+                }
+            }
+            if dragging_mask && let Some((x0, y0, x1, y1)) = masks.last().and_then(|m| clip_mask(m, sel_u)) {
+                let (x0, y0, x1, y1) = (x0 as i32, y0 as i32, x1 as i32, y1 as i32);
+                annot::fill_rect(px, w, h, x0, y0, x1, y0 + 1, ACCENT);
+                annot::fill_rect(px, w, h, x0, y1 - 1, x1, y1, ACCENT);
+                annot::fill_rect(px, w, h, x0, y0, x0 + 1, y1, ACCENT);
+                annot::fill_rect(px, w, h, x1 - 1, y0, x1, y1, ACCENT);
+            }
             // Cadre de 2 px autour de la sélection.
             let mut fill = |x0: i32, y0: i32, x1: i32, y1: i32, c: u32| {
                 for y in y0.max(0)..y1.min(h) {
@@ -603,7 +696,7 @@ impl App {
             fill(rx - 2, ry, rx, ry + rh, ACCENT);
             fill(rx + rw, ry, rx + rw + 2, ry + rh, ACCENT);
             // Poignées aux coins et au milieu des bords, une fois le tracé terminé.
-            if editing {
+            if editing && tool == Button::Adjust {
                 let hs = (3.0 * ui_scale).round() as i32;
                 let (l, t, r, b) = (rx - 1, ry - 1, rx + rw, ry + rh);
                 let (mx, my) = (rx + rw / 2, ry + rh / 2);
@@ -613,14 +706,12 @@ impl App {
                 }
             }
             // Étiquette « L x H » sous la sélection (au-dessus si pas la place).
-            let text = format!("{rw} x {rh}");
-            let sc = 2;
-            let (tw, th) = (font::text_width(&text, sc), font::H * sc);
-            let (bw, bh) = (tw + 12, th + 10);
-            let bx = rx.clamp(0, (w - bw).max(0));
-            let by = if ry + rh + 6 + bh <= h { ry + rh + 6 } else { (ry - 6 - bh).max(0) };
+            let (text, bx, by, bw, bh) = label_geom((rx, ry, rw, rh), w, h);
             fill(bx, by, bx + bw, by + bh, LABEL_BG);
-            font::draw_text(px, w, h, bx + 6, by + 5, &text, sc, ACCENT);
+            font::draw_text(px, w, h, bx + 6, by + 5, &text, 2, ACCENT);
+            if let Some(tb) = &toolbar {
+                tb.draw(px, w, h, tool, tb_hover, can_undo, ACCENT, LABEL_BG);
+            }
         } else if let Some((_, hx, hy)) = hover {
             // Repères en croix pour viser.
             let (hx, hy) = (hx as i32, hy as i32);
@@ -652,6 +743,25 @@ impl App {
         let c = &self.caps[cap];
         self.outcome = Some(Outcome::Region { cap, x: 0, y: 0, w: c.width, h: c.height });
     }
+}
+
+/// Étiquette « L x H » de la sélection : texte et boîte (x, y, largeur, hauteur),
+/// sous la sélection, ou au-dessus s'il n'y a pas la place.
+fn label_geom((rx, ry, rw, rh): (i32, i32, i32, i32), w: i32, h: i32) -> (String, i32, i32, i32, i32) {
+    let text = format!("{rw} x {rh}");
+    let (bw, bh) = (font::text_width(&text, 2) + 12, font::H * 2 + 10);
+    let bx = rx.clamp(0, (w - bw).max(0));
+    let by = if ry + rh + 6 + bh <= h { ry + rh + 6 } else { (ry - 6 - bh).max(0) };
+    (text, bx, by, bw, bh)
+}
+
+/// Intersection d'une zone pixellisée avec la sélection (x0, y0, x1, y1), si elle n'est pas vide.
+fn clip_mask(m: &Sel, (rx, ry, rw, rh): (u32, u32, u32, u32)) -> Option<(usize, usize, usize, usize)> {
+    let x0 = (m.l.floor().max(0.0) as u32).max(rx);
+    let y0 = (m.t.floor().max(0.0) as u32).max(ry);
+    let x1 = (m.r.ceil().max(0.0) as u32).min(rx + rw);
+    let y1 = (m.b.ceil().max(0.0) as u32).min(ry + rh);
+    (x0 < x1 && y0 < y1).then_some((x0 as usize, y0 as usize, x1 as usize, y1 as usize))
 }
 
 /// Remet une capture (sens physique de la dalle) dans le sens affiché à l'écran.
@@ -794,11 +904,18 @@ impl Dispatch2<wl_keyboard::WlKeyboard, App> for KbData {
                     app.repeat = None;
                 }
             }
+            KEY_ESC if pressed && app.tool == Button::Pixelate => app.set_tool(Button::Adjust, qh),
             KEY_ESC if pressed => {
                 if !app.clear_selection(qh) {
                     app.outcome = Some(Outcome::Cancel);
                 }
             }
+            KEY_P if pressed && app.sel.is_some() && !app.quick => {
+                let t = if app.tool == Button::Pixelate { Button::Adjust } else { Button::Pixelate };
+                app.set_tool(t, qh);
+            }
+            KEY_BACKSPACE if pressed => app.undo(qh),
+            KEY_Z_AZERTY | KEY_Z_QWERTY if pressed && app.ctrl_held => app.undo(qh),
             KEY_ENTER | KEY_KPENTER if pressed => {
                 if app.sel.is_some() {
                     app.confirm();
@@ -836,6 +953,13 @@ impl PointerHandler for App {
                 Motion { .. } => {
                     let prev = self.hover.filter(|h| h.0 == i).map(|h| (h.1, h.2));
                     self.hover = Some((i, pos.0, pos.1));
+                    if let (Some((m, anchor)), Some(s)) = (self.mask_drag.as_mut(), self.sel.filter(|s| s.ov == i))
+                        && m.ov == i
+                    {
+                        // La zone reste dans la sélection.
+                        let p = (pos.0.clamp(s.l, s.r), pos.1.clamp(s.t, s.b));
+                        *m = Sel::span(i, *anchor, p);
+                    }
                     if let (Some(g), Some(s)) = (self.grab.as_mut(), self.sel.as_mut().filter(|s| s.ov == i)) {
                         let (dx, dy) = prev.map_or((0.0, 0.0), |p| (pos.0 - p.0, pos.1 - p.1));
                         if (pos.0 - g.press.0).hypot(pos.1 - g.press.1) > 3.0 * scale {
@@ -860,6 +984,19 @@ impl PointerHandler for App {
                     self.request_redraw(i, qh);
                 }
                 Press { button: BTN_LEFT, time, .. } => {
+                    if let Some(tb) = self.toolbar(i).filter(|tb| tb.contains(pos)) {
+                        if let Some(b) = tb.button_at(pos) {
+                            self.press_button(b, qh);
+                        }
+                        continue;
+                    }
+                    if self.tool == Button::Pixelate {
+                        if self.sel.is_some_and(|s| s.ov == i && s.hit(pos, 0.0).is_some()) {
+                            self.mask_drag = Some((Sel::at(i, pos), pos));
+                            self.request_redraw(i, qh);
+                        }
+                        continue;
+                    }
                     let hit = self.sel.filter(|s| s.ov == i).and_then(|s| s.hit(pos, HANDLE_TOL * scale));
                     let double = hit == Some(0) && self.last_tap.is_some_and(|t| time.wrapping_sub(t) <= DOUBLE_CLICK_MS);
                     self.last_tap = None;
@@ -881,10 +1018,20 @@ impl PointerHandler for App {
                     self.grab = Some(Grab { kind, press: pos, moved: false });
                     self.request_redraw(i, qh);
                 }
+                Press { button: BTN_RIGHT, .. } if self.tool == Button::Pixelate => self.set_tool(Button::Adjust, qh),
                 Press { button: BTN_RIGHT, .. } => {
                     if !self.clear_selection(qh) {
                         self.outcome = Some(Outcome::Cancel);
                     }
+                }
+                Release { button: BTN_LEFT, .. } if self.mask_drag.is_some() => {
+                    let (mut m, _) = self.mask_drag.take().unwrap();
+                    m.snap();
+                    let (_, _, mw, mh) = self.sel_rect(&m);
+                    if mw >= 2 && mh >= 2 {
+                        self.masks.push(m);
+                    }
+                    self.request_redraw(i, qh);
                 }
                 Release { button: BTN_LEFT, time, .. } => {
                     let Some(g) = self.grab.take() else { continue };
@@ -1123,6 +1270,9 @@ fn run(opts: &Options) -> Result<bool, String> {
         repeat_interval: Some(Duration::from_millis(40)),
         repeat: None,
         quick: opts.quick,
+        tool: Button::Adjust,
+        masks: Vec::new(),
+        mask_drag: None,
         outcome: None,
     };
     queue.roundtrip(&mut app).map_err(|e| e.to_string())?;
@@ -1181,12 +1331,24 @@ fn run(opts: &Options) -> Result<bool, String> {
             dispatch_timeout(&conn, &mut queue, &mut app, timeout)?;
             app.tick_repeat(&qh);
         }
+        // Zones pixellisées : (capture, zone, échelle) — les overlays vont disparaître.
+        let masks: Vec<(usize, Sel, f64)> = app.masks.iter().map(|m| (app.overlays[m.ov].cap, *m, app.overlays[m.ov].scale)).collect();
         // Retire l'overlay avant d'écrire / notifier.
         app.overlays.clear();
         let _ = queue.roundtrip(&mut app);
         match app.outcome.take().unwrap() {
             Outcome::Cancel => return Ok(false),
-            Outcome::Region { cap, x, y, w, h } => crop(&app.caps[cap], x, y, w, h),
+            Outcome::Region { cap, x, y, w, h } => {
+                // Même calcul que l'aperçu : zones limitées à la sélection, même grille.
+                let c = &mut app.caps[cap];
+                let width = c.width as usize;
+                for (_, m, scale) in masks.iter().filter(|(mc, ..)| *mc == cap) {
+                    if let Some(r) = clip_mask(m, (x, y, w, h)) {
+                        annot::pixelate(&mut c.pixels, width, r, (annot::BLOCK * scale).round() as usize);
+                    }
+                }
+                crop(c, x, y, w, h)
+            }
         }
     };
 

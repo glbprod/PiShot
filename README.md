@@ -8,6 +8,7 @@ press Enter — done. The PNG is saved and copied to the clipboard.
 - Native capture through `wlr-screencopy` (no `grim`/`slurp`), ~0.1 s for 1080p on a Pi 5
 - Frozen screen during selection: you get exactly what you saw
 - Overlay through `wlr-layer-shell`, software-rendered, crosshair guides, live size label
+- Pixelate tool to hide sensitive areas before saving
 - Clipboard: file path *and* image at once
 - Single small binary (~900 KB), no `libxkbcommon` needed
 - User interface and messages in French
@@ -37,6 +38,22 @@ pishot [options]
 | Enter / double click inside         | capture the region                             |
 | single click / Enter, no region     | whole screen under the pointer                 |
 | Esc / right click                   | drop the region; with no region, cancel (exit code 1) |
+
+### Pixelate (hide sensitive areas)
+
+Once a region is selected, a small toolbar appears below it:
+**adjust** · **pixelate** │ **undo** · **capture**.
+
+In pixelate mode, drag inside the selection to hide an area (addresses, passwords,
+faces). The preview is exactly what gets saved: blocks are averaged on a fixed grid,
+so the original pixels are **not** recoverable from the PNG.
+
+| Key                         | Action                                  |
+|-----------------------------|-----------------------------------------|
+| `P`                         | toggle pixelate / adjust                |
+| Backspace, Ctrl+Z           | remove the last pixelated area          |
+| Esc / right click           | back to adjust mode                     |
+| Enter, ✓ button             | capture                                 |
 
 Files go to `$PISHOT_DIR`, or `~/Partage/Captures` by default, named
 `capture_YYYY-MM-DD_HH-MM-SS.png`.
